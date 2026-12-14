@@ -1,10 +1,10 @@
 package com.example.notificationreader.history
 
 import android.content.ContentValues
+import com.example.notificationreader.HistorySearch
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
-import com.example.notificationreader.debug.DebugLogStore
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -20,15 +20,7 @@ class NotificationHistoryRepository private constructor(context: Context) {
 
     fun save(record: NotificationHistoryRecord): Boolean {
         val db = database.writableDatabase
-        val contentDuplicate = findRecentContentDuplicate(db, record)
-        if (contentDuplicate != null) {
-            DebugLogStore.add(
-                record.notificationKey,
-                "SKIPPED",
-                duplicateContentLogMessage(record, contentDuplicate)
-            )
-            return false
-        }
+        if (hasRecentContentDuplicate(db, record)) return false
 
         val inserted = db.insertWithOnConflict(
             TABLE,
@@ -38,14 +30,12 @@ class NotificationHistoryRepository private constructor(context: Context) {
         )
         if (inserted != -1L) {
             trimToLimit(db)
-            DebugLogStore.add(record.notificationKey, "SAVED", historyLogMessage(record))
             return true
         }
 
         val existing = findByStorageKey(db, record.storageKey)
         return when (NotificationHistoryUpsertPolicy.actionFor(existing, record)) {
             NotificationHistoryUpsertAction.SAVED -> {
-                DebugLogStore.add(record.notificationKey, "SAVED", historyLogMessage(record))
                 true
             }
             NotificationHistoryUpsertAction.UPDATED -> {
@@ -56,50 +46,50 @@ class NotificationHistoryRepository private constructor(context: Context) {
                     arrayOf(requireNotNull(existing).id.toString())
                 )
                 trimToLimit(db)
-                DebugLogStore.add(record.notificationKey, "UPDATED", historyLogMessage(record))
                 true
             }
             NotificationHistoryUpsertAction.UNCHANGED -> {
-                DebugLogStore.add(record.notificationKey, "UNCHANGED", historyLogMessage(record))
                 false
             }
         }
     }
 
-    private data class ExistingContentDuplicate(
-        val record: NotificationHistoryRecord,
-        val ageMillis: Long
-    )
+    fun setStarred(id: Long, starred: Boolean) {
+        val values = ContentValues().apply { put("starred", if (starred) 1 else 0) }
+        database.writableDatabase.update(TABLE, values, "id = ?", arrayOf(id.toString()))
+    }
 
-    fun newest(limit: Int = NotificationHistoryLimitPolicy.MAX_RECORDS): List<NotificationHistoryRecord> {
-        return queryRecords(
-            selection = null,
-            selectionArgs = null,
-            orderBy = "posted_at DESC, saved_at DESC, id DESC",
-            limit = limit.toString()
-        )
+    // Match in Kotlin so Polish upper/lower-case letters work on SQLite builds without ICU.
+    fun loadPage(
+        packageName: String?,
+        starredOnly: Boolean,
+        query: String,
+        limit: Int,
+        onLoaded: (List<NotificationHistoryRecord>) -> Unit
+    ) {
+        executor.execute {
+            val conditions = mutableListOf<String>()
+            if (packageName != null) conditions += "package_name = ?"
+            if (starredOnly) conditions += "starred = 1"
+            val search = HistorySearch(query)
+            val records = database.readableDatabase.query(
+                TABLE, RECORD_COLUMNS, conditions.joinToString(" AND ").ifBlank { null },
+                packageName?.let { arrayOf(it) }, null, null, "posted_at DESC, saved_at DESC, id DESC",
+                if (query.isBlank()) limit.toString() else null
+            ).use { cursor ->
+                val result = mutableListOf<NotificationHistoryRecord>()
+                while (result.size < limit && cursor.moveToNext()) {
+                    val record = cursor.toRecord()
+                    if (query.isBlank() || search.matches(record)) result.add(record)
+                }
+                result
+            }
+            onLoaded(records)
+        }
     }
 
     fun byId(id: Long): NotificationHistoryRecord? =
         queryRecords("id = ?", arrayOf(id.toString()), "id", "1").firstOrNull()
-
-    fun byPackage(packageName: String, limit: Int = NotificationHistoryLimitPolicy.MAX_RECORDS): List<NotificationHistoryRecord> {
-        return queryRecords(
-            selection = "package_name = ?",
-            selectionArgs = arrayOf(packageName),
-            orderBy = "posted_at DESC, saved_at DESC, id DESC",
-            limit = limit.toString()
-        )
-    }
-
-    fun chronological(): List<NotificationHistoryRecord> {
-        return queryRecords(
-            selection = null,
-            selectionArgs = null,
-            orderBy = "posted_at ASC, saved_at ASC, id ASC",
-            limit = null
-        )
-    }
 
     fun applicationSummaries(): List<ApplicationHistorySummary> {
         val db = database.readableDatabase
@@ -185,10 +175,10 @@ class NotificationHistoryRepository private constructor(context: Context) {
         }
     }
 
-    private fun findRecentContentDuplicate(
+    private fun hasRecentContentDuplicate(
         db: SQLiteDatabase,
         incoming: NotificationHistoryRecord
-    ): ExistingContentDuplicate? {
+    ): Boolean {
         val lowerBoundSavedAt = incoming.savedAt -
             NotificationHistoryContentDuplicatePolicy.DEFAULT_DUPLICATE_CONTENT_WINDOW_MILLIS
         val incomingFingerprint = NotificationHistoryContentFingerprint.from(incoming)
@@ -206,30 +196,11 @@ class NotificationHistoryRepository private constructor(context: Context) {
             while (c.moveToNext()) {
                 val existing = c.toRecord()
                 if (NotificationHistoryContentFingerprint.from(existing) == incomingFingerprint) {
-                    return@use ExistingContentDuplicate(
-                        record = existing,
-                        ageMillis = incoming.savedAt - existing.savedAt
-                    )
+                    return@use true
                 }
             }
-            null
+            false
         }
-    }
-
-    private fun historyLogMessage(record: NotificationHistoryRecord): String {
-        return "${record.packageName} | ${record.title} | ${record.text} | storageKey=${record.storageKey}"
-    }
-
-    private fun duplicateContentLogMessage(
-        record: NotificationHistoryRecord,
-        duplicate: ExistingContentDuplicate
-    ): String {
-        return "action=SKIPPED | reason=DUPLICATE_CONTENT_WITHIN_WINDOW" +
-            " | packageName=${record.packageName}" +
-            " | notificationKey=${record.notificationKey}" +
-            " | historyFingerprintHash=${NotificationHistoryContentFingerprint.from(record).safeHash()}" +
-            " | matchingRecordAgeMillis=${duplicate.ageMillis}" +
-            " | matchingRecordId=${duplicate.record.id}"
     }
 
     private fun trimToLimit(db: SQLiteDatabase) {
@@ -274,7 +245,8 @@ class NotificationHistoryRepository private constructor(context: Context) {
             postedAt = getLong(8),
             savedAt = getLong(9),
             hasImageOrLargeIcon = getInt(10) == 1,
-            storageKey = getString(11)
+            storageKey = getString(11),
+            starred = getInt(12) != 0
         )
     }
 
@@ -292,7 +264,8 @@ class NotificationHistoryRepository private constructor(context: Context) {
             "posted_at",
             "saved_at",
             "has_image_or_large_icon",
-            "storage_key"
+            "storage_key",
+            "starred"
         )
 
         @Volatile

@@ -12,7 +12,8 @@ data class NotificationHistoryRecord(
     val postedAt: Long,
     val savedAt: Long,
     val hasImageOrLargeIcon: Boolean,
-    val storageKey: String
+    val storageKey: String,
+    val starred: Boolean = false
 )
 
 data class ApplicationHistorySummary(

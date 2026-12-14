@@ -6,7 +6,25 @@ import android.content.SharedPreferences
 class NotificationSpeechPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("notification_speech", Context.MODE_PRIVATE)
 
+    val ratePercent get() = prefs.getInt("rate", 100)
+    val quietHours get() = QuietHours(
+        prefs.getInt("quiet_start", 1320),
+        prefs.getInt("quiet_end", 420),
+        prefs.getBoolean("quiet_enabled", false)
+    )
+
+    fun setRate(percent: Int) {
+        require(percent in SpeechRates.choices)
+        prefs.edit().putInt("rate", percent).apply()
+    }
+
+    fun setQuietHours(hours: QuietHours) {
+        prefs.edit().putInt("quiet_start", hours.start).putInt("quiet_end", hours.end)
+            .putBoolean("quiet_enabled", hours.enabled).apply()
+    }
+
     fun rules() = SpeechRules(
+        quietHours = quietHours,
         pausedUntilMillis = prefs.getLong(PAUSED_UNTIL, 0),
         enabled = prefs.getBoolean(ENABLED, true),
         mutedPackages = prefs.getStringSet(MUTED, emptySet()).orEmpty(),

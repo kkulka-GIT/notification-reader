@@ -1,6 +1,7 @@
 package com.example.notificationreader
 
 data class SpeechRules(
+    val quietHours: QuietHours = QuietHours(),
     val pausedUntilMillis: Long = 0,
     val enabled: Boolean = true,
     val mutedPackages: Set<String> = emptySet(),
@@ -14,6 +15,6 @@ data class SpeechRules(
         isMessageOrEmail: Boolean,
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean =
-        enabled && nowMillis >= pausedUntilMillis && packageName !in mutedPackages &&
+        enabled && !quietHours.active() && nowMillis >= pausedUntilMillis && packageName !in mutedPackages &&
             !(skipSummaries && isGroupSummary) && (!messagesOnly || isMessageOrEmail)
 }

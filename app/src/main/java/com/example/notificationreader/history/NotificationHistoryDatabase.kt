@@ -25,6 +25,7 @@ class NotificationHistoryDatabase(context: Context) : SQLiteOpenHelper(
                 posted_at INTEGER NOT NULL,
                 saved_at INTEGER NOT NULL,
                 has_image_or_large_icon INTEGER NOT NULL,
+                starred INTEGER NOT NULL DEFAULT 0,
                 storage_key TEXT NOT NULL UNIQUE
             )
             """.trimIndent()
@@ -34,13 +35,13 @@ class NotificationHistoryDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 1) {
-            onCreate(db)
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE notifications ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")
         }
     }
 
     companion object {
         private const val DATABASE_NAME = "notification_history.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
     }
 }

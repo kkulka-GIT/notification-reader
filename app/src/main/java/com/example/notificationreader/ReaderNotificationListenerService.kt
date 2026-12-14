@@ -5,17 +5,11 @@ import android.service.notification.NotificationListenerService
 import com.example.notificationreader.message.MessageNotificationDetector
 import android.service.notification.StatusBarNotification
 import android.speech.tts.TextToSpeech
-import com.example.notificationreader.debug.DebugLogStore
-import com.example.notificationreader.decision.NotificationDecision
 import com.example.notificationreader.decision.NotificationDecisionCoordinator
-import com.example.notificationreader.decision.NotificationDecisionLogFormatter
 import com.example.notificationreader.decision.NotificationSpeechSelection
 import com.example.notificationreader.history.NotificationHistoryExtractor
-import com.example.notificationreader.history.NotificationHistoryInterpretation
-import com.example.notificationreader.history.NotificationHistoryInterpretationAction
 import com.example.notificationreader.history.NotificationHistoryInterpreter
 import com.example.notificationreader.history.NotificationHistoryRepository
-import com.example.notificationreader.history.RawNotificationEvent
 import com.example.notificationreader.message.MessageNotificationSpeechPath
 import java.util.ArrayDeque
 import java.util.Locale
@@ -61,79 +55,24 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (sbn.packageName == packageName) return
-        DebugLogStore.add(sbn.key, "RECEIVED", receivedMessage(sbn))
+        val event = NotificationHistoryExtractor.rawEventFromStatusBarNotification(applicationContext, sbn) ?: return
+        val interpretation = historyInterpreter.interpret(event)
+        if (interpretation.shouldWriteHistory) {
+            historyRepository.saveAsync(requireNotNull(interpretation.record))
+        }
+        if (!interpretation.shouldSpeak) return
 
-        val rawEvent = NotificationHistoryExtractor.rawEventFromStatusBarNotification(applicationContext, sbn)
-        if (rawEvent == null) {
-            DebugLogStore.add(sbn.key, "SKIPPED", "Raw notification event could not be extracted")
-            return
-        }
-
-        DebugLogStore.add(sbn.key, "EXTRACTED", rawEventMessage(rawEvent))
-        val interpretation = historyInterpreter.interpret(rawEvent)
-        if (interpretation.action != NotificationHistoryInterpretationAction.SKIPPED) {
-            DebugLogStore.add(sbn.key, interpretation.action.name, interpretationMessage(interpretation, rawEvent))
-        }
-        when (interpretation.action) {
-            NotificationHistoryInterpretationAction.IGNORE -> {
-                DebugLogStore.add(sbn.key, "SKIPPED", skippedInterpretationMessage(interpretation, rawEvent))
-            }
-            NotificationHistoryInterpretationAction.SKIPPED -> {
-                DebugLogStore.add(sbn.key, "SKIPPED", skippedInterpretationMessage(interpretation, rawEvent))
-            }
-            NotificationHistoryInterpretationAction.CREATE,
-            NotificationHistoryInterpretationAction.UPDATE -> {
-                if (interpretation.shouldWriteHistory) {
-                    historyRepository.saveAsync(requireNotNull(interpretation.record))
-                }
-            }
-        }
-
-        if (!interpretation.shouldSpeak) {
-            logDecision(sbn.key, rawEvent, decisionCoordinator.decide(rawEvent, interpretation))
-            return
-        }
         val rules = preferences.rules()
         val isMessage = MessageNotificationDetector.isMessageCandidate(sbn) || NotificationAnnouncementMapper.isEmail(sbn)
-        if (!rules.allows(rawEvent.packageName, rawEvent.isGroupSummary, isMessage)) {
-            logDecision(
-                sbn.key,
-                rawEvent,
-                decisionCoordinator.decide(
-                    event = rawEvent,
-                    historyInterpretation = interpretation,
-                    speechPrefsEnabled = false
-                )
-            )
-            return
-        }
-        val speechFingerprint = NotificationSpeechFingerprint.fromStatusBarNotification(sbn)
-        val speechDuplicateDecision = speechDuplicatePolicy.evaluate(sbn.key, speechFingerprint)
-        when (speechDuplicateDecision) {
-            NotificationSpeechDuplicateDecision.Allow -> Unit
-            NotificationSpeechDuplicateDecision.DuplicateNotificationKey -> {
-                logDecision(sbn.key, rawEvent, decisionCoordinator.decide(rawEvent, interpretation, speechDuplicateDecision))
-                DebugLogStore.add(
-                    sbn.key,
-                    "SKIPPED",
-                    "Duplicate speech notification key | notificationKey=${sbn.key} | speechFingerprint=" + speechFingerprint
-                )
-                return
-            }
-            NotificationSpeechDuplicateDecision.DuplicateFingerprintWithinWindow -> {
-                logDecision(sbn.key, rawEvent, decisionCoordinator.decide(rawEvent, interpretation, speechDuplicateDecision))
-                DebugLogStore.add(
-                    sbn.key,
-                    "SKIPPED",
-                    "Duplicate speech fingerprint within 5 seconds | notificationKey=${sbn.key} | speechFingerprint=" + speechFingerprint
-                )
-                return
-            }
-        }
+        if (!rules.allows(event.packageName, event.isGroupSummary, isMessage)) return
+
+        val fingerprint = NotificationSpeechFingerprint.fromStatusBarNotification(sbn)
+        val duplicate = speechDuplicatePolicy.evaluate(sbn.key, fingerprint)
+        if (duplicate != NotificationSpeechDuplicateDecision.Allow) return
 
         val messageSpeechResult = if (rules.appNameOnly) null else MessageNotificationSpeechPath.resultFor(sbn)
         val speechSelection = if (rules.appNameOnly) {
-            NotificationSpeechSelection(text = rawEvent.applicationName, templateId = "APP_NAME_ONLY")
+            NotificationSpeechSelection(text = event.applicationName, templateId = "APP_NAME_ONLY")
         } else if (messageSpeechResult != null) {
             NotificationSpeechSelection(
                 text = messageSpeechResult.text,
@@ -141,21 +80,12 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
             )
         } else {
             NotificationSpeechSelection(
-                text = NotificationAnnouncementMapper.messageFor(sbn, rawEvent.applicationName),
+                text = NotificationAnnouncementMapper.messageFor(sbn, event.applicationName),
                 templateId = "ANNOUNCEMENT_FALLBACK"
             )
         }
-        logDecision(
-            sbn.key,
-            rawEvent,
-            decisionCoordinator.decide(rawEvent, interpretation, speechDuplicateDecision, speechSelection)
-        )
-        DebugLogStore.add(
-            sbn.key,
-            "SPOKEN",
-            speechSelection.text + " | notificationKey=${sbn.key} | speechFingerprint=" + speechFingerprint
-        )
-        speak(speechSelection.text)
+        val decision = decisionCoordinator.decide(event, interpretation, duplicate, speechSelection)
+        decision.finalSpeechText?.let { speak(it) }
     }
 
     override fun onDestroy() {
@@ -175,6 +105,8 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
             return
         }
 
+        if (preferences.quietHours.active()) return
+        tts?.setSpeechRate(SpeechRates.multiplier(preferences.ratePercent))
         message.chunked(TextToSpeech.getMaxSpeechInputLength()).forEach { part ->
             tts?.speak(part, TextToSpeech.QUEUE_ADD, null, "notification-${System.nanoTime()}")
         }
@@ -190,56 +122,6 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
         while (pendingMessages.size > MAX_PENDING_MESSAGES) {
             pendingMessages.removeFirst()
         }
-    }
-
-    private fun logDecision(
-        notificationKey: String,
-        event: RawNotificationEvent,
-        decision: NotificationDecision
-    ) {
-        NotificationDecisionLogFormatter.diagnosticEntries(event, decision).forEach { entry ->
-            DebugLogStore.add(notificationKey, entry.stage, entry.message)
-        }
-    }
-
-    private fun interpretationMessage(
-        interpretation: NotificationHistoryInterpretation,
-        event: RawNotificationEvent
-    ): String {
-        return "action=" + interpretation.action.name + " | reason=" + interpretation.reason +
-            " | explanation=" + interpretation.explanation + " | " +
-            "notificationKey=" + event.notificationKey + " | packageName=" + event.packageName +
-            " | category=" + event.category + historyDuplicateMessage(interpretation)
-    }
-
-    private fun skippedInterpretationMessage(
-        interpretation: NotificationHistoryInterpretation,
-        event: RawNotificationEvent
-    ): String {
-        return "action=" + interpretation.action.name + " | reason=" + interpretation.reason +
-            " | explanation=" + interpretation.explanation + " | " +
-            "notificationKey=" + event.notificationKey + " | packageName=" + event.packageName +
-            " | category=" + event.category + historyDuplicateMessage(interpretation)
-    }
-
-    private fun historyDuplicateMessage(interpretation: NotificationHistoryInterpretation): String {
-        val fingerprintHash = interpretation.historyFingerprintHash ?: return ""
-        val ageMillis = interpretation.matchingRecordAgeMillis
-        return " | historyFingerprintHash=$fingerprintHash" +
-            if (ageMillis != null) " | matchingRecordAgeMillis=$ageMillis" else ""
-    }
-
-    private fun receivedMessage(sbn: StatusBarNotification): String {
-        val extras = sbn.notification?.extras
-        val title = extras?.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val text = extras?.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString().orEmpty()
-        return "${sbn.packageName} | $title | $text"
-    }
-
-    private fun rawEventMessage(event: RawNotificationEvent): String {
-        return "${event.packageName} | ${event.title} | ${event.text} | category=${event.category} | " +
-            "id=${event.notificationId} | tag=${event.tag} | groupKey=${event.groupKey} | " +
-            "isGroupSummary=${event.isGroupSummary} | hasImageOrLargeIcon=${event.hasImageOrLargeIcon}"
     }
 
     companion object {
