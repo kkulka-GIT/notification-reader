@@ -54,7 +54,7 @@ class NotificationSpeechDuplicatePolicyTest {
     }
 
     @Test
-    fun duplicateNotificationKeyStillSkipsEvent() {
+    fun sameKeyWithNewMessageIsAllowed() {
         val policy = NotificationSpeechDuplicatePolicy(duplicateFingerprintWindowMillis = 5_000L)
 
         assertEquals(
@@ -62,8 +62,8 @@ class NotificationSpeechDuplicatePolicyTest {
             policy.evaluate("same-key", fingerprint(packageName = "com.example.mail", title = "Mail", text = "Hello"), nowMillis = 10_000L)
         )
         assertEquals(
-            NotificationSpeechDuplicateDecision.DuplicateNotificationKey,
-            policy.evaluate("same-key", fingerprint(packageName = "com.example.mail", title = "Mail", text = "Different"), nowMillis = 16_000L)
+            NotificationSpeechDuplicateDecision.Allow,
+            policy.evaluate("same-key", fingerprint(packageName = "com.example.mail", title = "Mail", text = "Different"), nowMillis = 10_100L)
         )
     }
 
@@ -79,6 +79,15 @@ class NotificationSpeechDuplicatePolicyTest {
                 subText = " Inbox "
             ).toString()
         )
+    }
+
+    @Test
+    fun sameKeyAndContentExpireAfterFiveSeconds() {
+        val policy = NotificationSpeechDuplicatePolicy()
+        val message = fingerprint("chat", "Anna", "OK")
+        policy.evaluate("thread", message, 0)
+        assertEquals(NotificationSpeechDuplicateDecision.DuplicateNotificationKey, policy.evaluate("thread", message, 5000))
+        assertEquals(NotificationSpeechDuplicateDecision.Allow, policy.evaluate("thread", message, 5001))
     }
 
     private fun fingerprint(

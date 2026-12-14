@@ -29,6 +29,7 @@ object MessageNotificationNormalizer {
     }
 
     private fun newestStructuredMessage(packageName: String, notification: Notification): SemanticMessageNotification? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val messages = notification.extras
             ?.getParcelableArray(Notification.EXTRA_MESSAGES)
             ?.let { Notification.MessagingStyle.Message.getMessagesFromBundleArray(it) }

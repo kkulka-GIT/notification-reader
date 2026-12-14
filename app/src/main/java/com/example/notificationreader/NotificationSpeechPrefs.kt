@@ -1,20 +1,47 @@
 package com.example.notificationreader
 
 import android.content.Context
+import android.content.SharedPreferences
 
-object NotificationSpeechPrefs {
-    private const val PREFS_NAME = "notification_speech"
-    private const val KEY_SPEAKING_ENABLED = "speaking_enabled"
+class NotificationSpeechPrefs(context: Context) {
+    private val prefs = context.getSharedPreferences("notification_speech", Context.MODE_PRIVATE)
 
-    fun isSpeakingEnabled(context: Context): Boolean {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_SPEAKING_ENABLED, true)
+    fun rules() = SpeechRules(
+        pausedUntilMillis = prefs.getLong(PAUSED_UNTIL, 0),
+        enabled = prefs.getBoolean(ENABLED, true),
+        mutedPackages = prefs.getStringSet(MUTED, emptySet()).orEmpty(),
+        messagesOnly = prefs.getBoolean(MESSAGES_ONLY, false),
+        skipSummaries = prefs.getBoolean(SKIP_SUMMARIES, true),
+        appNameOnly = prefs.getBoolean(APP_NAME_ONLY, false)
+    )
+
+    fun set(key: String, enabled: Boolean) {
+        val edit = prefs.edit().putBoolean(key, enabled)
+        if (key == ENABLED) edit.remove(PAUSED_UNTIL)
+        edit.apply()
     }
 
-    fun setSpeakingEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_SPEAKING_ENABLED, enabled)
-            .apply()
+    fun pauseFor(minutes: Int) {
+        prefs.edit().putLong(PAUSED_UNTIL, System.currentTimeMillis() + minutes * 60_000L).apply()
+    }
+
+    fun setMuted(packageName: String, muted: Boolean) {
+        val packages = rules().mutedPackages
+        prefs.edit().putStringSet(MUTED, if (muted) packages + packageName else packages - packageName).apply()
+    }
+
+    fun register(listener: SharedPreferences.OnSharedPreferenceChangeListener) =
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+
+    fun unregister(listener: SharedPreferences.OnSharedPreferenceChangeListener) =
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+
+    companion object {
+        const val ENABLED = "speaking_enabled"
+        const val MESSAGES_ONLY = "messages_only"
+        const val SKIP_SUMMARIES = "skip_summaries"
+        const val APP_NAME_ONLY = "app_name_only"
+        private const val PAUSED_UNTIL = "paused_until"
+        private const val MUTED = "muted_packages"
     }
 }

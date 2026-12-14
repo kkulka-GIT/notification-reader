@@ -9,7 +9,8 @@ import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
-import android.text.TextUtils
+import android.app.NotificationManager
+import android.content.ComponentName
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -29,6 +30,11 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
+    private val preferences by lazy { NotificationSpeechPrefs(this) }
+    private lateinit var scrollView: ScrollView
+    private var selectedRecordId: Long? = null
+    private var listSize = PAGE_SIZE
+    private var listScroll = 0
     private lateinit var repository: NotificationHistoryRepository
     private lateinit var statusView: TextView
     private lateinit var sectionTitleView: TextView
@@ -64,7 +70,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             setTextColor(getColor(android.R.color.black))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
-        root.addView(titleView, fullWidthParams())
+        if (resources.configuration.screenHeightDp >= 520 && resources.configuration.fontScale <= 1.3f) {
+            root.addView(titleView, fullWidthParams())
+        }
 
         val navigation = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -80,19 +88,26 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         root.addView(navigation, fullWidthParams())
 
         sectionTitleView = TextView(this).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
             textSize = 22f
             setTextColor(getColor(android.R.color.black))
             setPadding(0, 0, 0, 12)
         }
-        root.addView(sectionTitleView, fullWidthParams())
 
-        val scrollView = ScrollView(this).apply {
+
+        scrollView = ScrollView(this).apply {
             isFillViewport = false
         }
         contentLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        scrollView.addView(contentLayout, fullWidthParams())
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(sectionTitleView, fullWidthParams())
+            addView(contentLayout, fullWidthParams())
+        }
+        scrollView.addView(body, fullWidthParams())
         root.addView(scrollView, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             0,
@@ -100,19 +115,50 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         ))
 
         setContentView(root)
-        showRecent()
+        savedInstanceState?.let {
+            currentSection = Section.valueOf(it.getString("section") ?: Section.RECENT.name)
+            selectedPackageName = it.getString("package")
+            selectedRecordId = it.getLong("record").takeIf { id -> id > 0 }
+            listSize = it.getInt("size", PAGE_SIZE)
+            listScroll = it.getInt("scroll")
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("section", currentSection.name)
+        outState.putString("package", selectedPackageName)
+        outState.putLong("record", selectedRecordId ?: 0)
+        outState.putInt("size", listSize)
+        outState.putInt("scroll", if (selectedRecordId == null) scrollView.scrollY else listScroll)
+    }
+
+    override fun onPause() {
+        if (selectedRecordId == null) listScroll = scrollView.scrollY
+        super.onPause()
+    }
+
+    @Deprecated("Compatibility with Android 8 and later")
+    override fun onBackPressed() {
+        when {
+            selectedRecordId != null -> returnToList()
+            currentSection == Section.APPLICATION_DETAILS -> showApplications()
+            currentSection == Section.DIAGNOSTIC_LOGS -> showSettings()
+            currentSection != Section.RECENT -> showRecent()
+            else -> super.onBackPressed()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        refreshCurrentSection()
+        val record = selectedRecordId?.let { repository.byId(it) }
+        if (record != null) showRecordDetails(record) else returnToList()
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             val polishStatus = tts?.setLanguage(Locale("pl", "PL"))
-            ttsReady = polishStatus != TextToSpeech.LANG_MISSING_DATA &&
-                polishStatus != TextToSpeech.LANG_NOT_SUPPORTED
+            ttsReady = polishStatus != null && polishStatus >= TextToSpeech.LANG_AVAILABLE
         } else {
             ttsReady = false
         }
@@ -120,9 +166,16 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         tts?.stop()
+        pauseButton?.removeCallbacks(refreshPause)
         tts?.shutdown()
         tts = null
         super.onDestroy()
+    }
+
+    private fun clearContent() {
+        pauseButton?.removeCallbacks(refreshPause)
+        pauseButton = null
+        contentLayout.removeAllViews()
     }
 
     private fun showRecent() {
@@ -130,14 +183,67 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         selectedPackageName = null
         sectionTitleView.text = "Ostatnie"
         updateNavigationState()
-        contentLayout.removeAllViews()
+        clearContent()
 
-        val records = repository.newest()
+        if (!isNotificationAccessEnabled()) {
+            addDetailField("Dostęp wyłączony", "Aby odbierać nowe powiadomienia, zezwól na dostęp w Androidzie. Czytnik zapisze lokalnie do tysiąca powiadomień. Odczyt możesz zmienić w ustawieniach.")
+            addAccessButton()
+        }
+        addPauseControl()
+        addActionButton("Odśwież", "Odśwież ostatnie powiadomienia") { showRecent() }
+        val records = repository.newest(listSize + 1)
         if (records.isEmpty()) {
             addEmptyHistoryMessage()
             return
         }
-        records.forEach { record -> addRecordRow(record) }
+        showPage(records)
+    }
+
+    private val refreshPause = Runnable { pauseButton?.let { updatePauseControl(it) } }
+    private var pauseButton: Button? = null
+
+    private fun addPauseControl() {
+        val button = Button(this).apply {
+            textSize = 18f
+            minHeight = dp(56)
+            isAllCaps = false
+        }
+        contentLayout.addView(button, fullWidthParams())
+        pauseButton = button
+        updatePauseControl(button)
+    }
+
+    private fun updatePauseControl(button: Button) {
+        button.removeCallbacks(refreshPause)
+        val rules = preferences.rules()
+        val remaining = rules.pausedUntilMillis - System.currentTimeMillis()
+        if (!rules.enabled || remaining > 0) {
+            button.text = if (!rules.enabled) {
+                "Włącz automatyczny odczyt"
+            } else {
+                val until = android.text.format.DateFormat.getTimeFormat(this).format(Date(rules.pausedUntilMillis))
+                "Pauza do $until. Wznów teraz"
+            }
+            button.setOnClickListener {
+                preferences.set(NotificationSpeechPrefs.ENABLED, true)
+                updatePauseControl(button)
+            }
+            if (remaining > 0) button.postDelayed(refreshPause, remaining)
+            return
+        }
+
+        button.text = "Wstrzymaj odczyt"
+        button.setOnClickListener {
+            val durations = intArrayOf(15, 30, 60, 120)
+            AlertDialog.Builder(this)
+                .setTitle("Wstrzymaj automatyczny odczyt")
+                .setItems(arrayOf("15 minut", "30 minut", "Godzina", "Dwie godziny")) { _, index ->
+                    preferences.pauseFor(durations[index])
+                    updatePauseControl(button)
+                }
+                .setNegativeButton("Anuluj", null)
+                .show()
+        }
     }
 
     private fun showApplications() {
@@ -145,7 +251,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         selectedPackageName = null
         sectionTitleView.text = "Aplikacje"
         updateNavigationState()
-        contentLayout.removeAllViews()
+        clearContent()
 
         val summaries = repository.applicationSummaries()
         if (summaries.isEmpty()) {
@@ -160,8 +266,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         selectedPackageName = packageName
         sectionTitleView.text = applicationName
         updateNavigationState()
-        contentLayout.removeAllViews()
+        clearContent()
 
+        addAppSwitch(packageName, applicationName)
         addActionButton("Wróć do aplikacji", "Wróć do listy aplikacji") { showApplications() }
         addActionButton(
             "Usuń historię tej aplikacji",
@@ -176,12 +283,12 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             }
         }
 
-        val records = repository.byPackage(packageName)
+        val records = repository.byPackage(packageName, listSize + 1)
         if (records.isEmpty()) {
             addEmptyHistoryMessage()
             return
         }
-        records.forEach { record -> addRecordRow(record) }
+        showPage(records)
     }
 
     private fun showSettings() {
@@ -189,7 +296,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         selectedPackageName = null
         sectionTitleView.text = "Ustawienia"
         updateNavigationState()
-        contentLayout.removeAllViews()
+        clearContent()
 
         statusView = TextView(this).apply {
             textSize = 18f
@@ -199,31 +306,29 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         contentLayout.addView(statusView, fullWidthParams())
         updateNotificationAccessStatus()
 
-        addActionButton(
-            "Dostęp do powiadomień",
-            "Otwórz ustawienia dostępu do powiadomień"
-        ) {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        addAccessButton()
+        val rules = preferences.rules()
+        addSwitch("Automatyczny odczyt", rules.enabled) { preferences.set(NotificationSpeechPrefs.ENABLED, it) }
+        addSwitch("Czytaj tylko nazwę aplikacji", rules.appNameOnly) {
+            preferences.set(NotificationSpeechPrefs.APP_NAME_ONLY, it)
         }
-
-        addActionButton(
-            "Logi diagnostyczne",
-            "Pokaż logi diagnostyczne"
-        ) {
-            showDiagnosticLogs()
+        addSwitch("Tylko wiadomości i e-maile", rules.messagesOnly) {
+            preferences.set(NotificationSpeechPrefs.MESSAGES_ONLY, it)
         }
-
-        val speakingSwitch = Switch(this).apply {
-            text = "Odczyt głosowy"
-            textSize = 20f
-            minHeight = dp(56)
-            isChecked = NotificationSpeechPrefs.isSpeakingEnabled(this@MainActivity)
-            contentDescription = "Odczyt głosowy powiadomień"
-            setOnCheckedChangeListener { _, isChecked ->
-                NotificationSpeechPrefs.setSpeakingEnabled(this@MainActivity, isChecked)
+        addSwitch("Pomijaj podsumowania grup", rules.skipSummaries) {
+            preferences.set(NotificationSpeechPrefs.SKIP_SUMMARIES, it)
+        }
+        addDetailField("Filtry", "Dotyczą automatycznego odczytu. Historia nadal zawiera treść. W sekcji Aplikacje możesz wyciszyć wybrane źródła.")
+        addActionButton("Próba głosu", "Odtwórz test polskiego głosu") {
+            readAloud("Czytnik powiadomień. Próba głosu.")
+        }
+        if (rules.mutedPackages.isNotEmpty()) {
+            addDetailField("Wyciszone aplikacje", "Włącz odczyt, aby usunąć aplikację z listy wyciszonych.")
+            rules.mutedPackages.sorted().forEach { pkg ->
+                addAppSwitch(pkg, com.example.notificationreader.history.ApplicationNameResolver.resolve(this, pkg))
             }
         }
-        contentLayout.addView(speakingSwitch, fullWidthParams())
+        addActionButton("Logi diagnostyczne", "Pokaż logi diagnostyczne") { showDiagnosticLogs() }
 
         addActionButton("Usuń całą historię", "Usuń całą historię powiadomień") {
             confirm(
@@ -231,8 +336,35 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 message = "Zostaną usunięte wszystkie zapisane powiadomienia."
             ) {
                 repository.clear()
+                DebugLogStore.clear()
                 showSettings()
             }
+        }
+    }
+
+    private fun addAccessButton() {
+        addActionButton("Dostęp do powiadomień", "Otwórz ustawienia dostępu do powiadomień") {
+            try {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            } catch (_: android.content.ActivityNotFoundException) {
+                Toast.makeText(this, "Otwórz dostęp do powiadomień w ustawieniach Androida", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun addSwitch(label: String, checked: Boolean, change: (Boolean) -> Unit) {
+        contentLayout.addView(Switch(this).apply {
+            text = label
+            textSize = 20f
+            minHeight = dp(56)
+            isChecked = checked
+            setOnCheckedChangeListener { _, value -> change(value) }
+        }, fullWidthParams())
+    }
+
+    private fun addAppSwitch(pkg: String, name: String) {
+        addSwitch("Zezwalaj na odczyt z aplikacji $name", pkg !in preferences.rules().mutedPackages) {
+            preferences.setMuted(pkg, !it)
         }
     }
 
@@ -241,11 +373,17 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         selectedPackageName = null
         sectionTitleView.text = "Logi diagnostyczne"
         updateNavigationState()
-        contentLayout.removeAllViews()
+        clearContent()
 
         addActionButton("Wróć do ustawień", "Wróć do ustawień") { showSettings() }
+        addSwitch("Zbieraj logi zawierające treść powiadomień do zakończenia procesu", DebugLogStore.enabled) {
+            DebugLogStore.enabled = it
+            showDiagnosticLogs()
+        }
+        if (!DebugLogStore.enabled) return
+        addActionButton("Odśwież logi", "Odśwież logi") { showDiagnosticLogs() }
         addActionButton("Kopiuj logi", "Kopiuj wszystkie logi diagnostyczne") {
-            copyDiagnosticLogs()
+            confirm("Skopiować logi?", "Do schowka mogą trafić prywatne wiadomości i kody.") { copyDiagnosticLogs() }
         }
 
         val logs = DebugLogStore.all()
@@ -261,6 +399,24 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
 
         logs.forEach { entry -> addDebugLogEntry(entry) }
+    }
+
+    private fun showPage(records: List<NotificationHistoryRecord>) {
+        records.take(listSize).forEach { addRecordRow(it) }
+        if (records.size > listSize) {
+            addActionButton("Pokaż starsze", "Pokaż kolejne starsze powiadomienia") {
+                listScroll = scrollView.scrollY
+                listSize += PAGE_SIZE
+                returnToList()
+            }
+        }
+    }
+
+    private fun returnToList() {
+        val scroll = listScroll
+        selectedRecordId = null
+        refreshCurrentSection()
+        scrollView.post { scrollView.scrollTo(0, scroll) }
     }
 
     private fun addRecordRow(record: NotificationHistoryRecord) {
@@ -284,7 +440,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             minHeight = dp(56)
             isAllCaps = false
             contentDescription = "Pokaż szczegóły powiadomienia z aplikacji ${record.applicationName}"
-            setOnClickListener { showRecordDetails(record) }
+            setOnClickListener {
+                listScroll = scrollView.scrollY
+                showRecordDetails(record)
+            }
         }
         container.addView(openButton, fullWidthParams())
         addDivider(container)
@@ -292,10 +451,15 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     private fun showRecordDetails(record: NotificationHistoryRecord) {
-        contentLayout.removeAllViews()
+        clearContent()
+        selectedRecordId = record.id
+        scrollView.scrollTo(0, 0)
         sectionTitleView.text = "Szczegóły powiadomienia"
 
-        addActionButton("Wróć", "Wróć do poprzedniej listy") { refreshCurrentSection() }
+        addActionButton("Wróć", "Wróć do poprzedniej listy") { returnToList() }
+        addActionButton("Odczytaj", "Odczytaj pełną treść zapisanego powiadomienia") { speakRecord(record) }
+        addActionButton("Zatrzymaj", "Zatrzymaj ręczny odczyt") { tts?.stop() }
+        addAppSwitch(record.packageName, record.applicationName)
         addDetailField("Aplikacja", record.applicationName)
         addDetailField("Pakiet", record.packageName)
         addDetailField("Klucz powiadomienia", record.notificationKey)
@@ -306,18 +470,14 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         addDetailField("Tekst rozszerzony", record.expandedText)
         addDetailField("Podtekst", record.subText)
         addDetailField("Zawiera obraz lub dużą ikonę", if (record.hasImageOrLargeIcon) "Tak" else "Nie")
-        addDebugLogs(record)
-
-        addActionButton("Odczytaj", "Odczytaj wybrane zapisane powiadomienie") {
-            speakRecord(record)
-        }
+        if (DebugLogStore.enabled) addDebugLogs(record)
         addActionButton("Usuń", "Usuń wybrane zapisane powiadomienie") {
             confirm(
                 title = "Usunąć powiadomienie?",
                 message = "Zostanie usunięty tylko ten zapis historii."
             ) {
                 repository.delete(record.id)
-                refreshCurrentSection()
+                returnToList()
             }
         }
     }
@@ -435,11 +595,23 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             record.text,
             record.expandedText,
             record.subText
-        ).filter { it.isNotEmpty() }.joinToString(". ")
+        ).filter { it.isNotEmpty() }.distinct().joinToString(". ")
             .ifEmpty { "Brak tekstu do odczytania" }
 
-        if (ttsReady) {
-            tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "history-${record.id}")
+        readAloud(message)
+    }
+
+    private fun readAloud(message: String) {
+        if (!ttsReady) {
+            Toast.makeText(this, "Głos nie jest gotowy. Sprawdź polski głos w ustawieniach syntezy mowy.", Toast.LENGTH_LONG).show()
+            return
+        }
+        message.chunked(TextToSpeech.getMaxSpeechInputLength()).forEachIndexed { index, part ->
+            val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            if (tts?.speak(part, mode, null, "manual-$index") != TextToSpeech.SUCCESS) {
+                Toast.makeText(this, "Nie udało się odczytać tekstu", Toast.LENGTH_LONG).show()
+                return
+            }
         }
     }
 
@@ -471,9 +643,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     private fun updateNavigationState() {
-        recentButton.isEnabled = currentSection != Section.RECENT
-        appsButton.isEnabled = currentSection != Section.APPLICATIONS && currentSection != Section.APPLICATION_DETAILS
-        settingsButton.isEnabled = currentSection != Section.SETTINGS
+        selectedRecordId = null
+        scrollView.scrollTo(0, 0)
+        recentButton.isSelected = currentSection == Section.RECENT
+        appsButton.isSelected = currentSection == Section.APPLICATIONS || currentSection == Section.APPLICATION_DETAILS
+        settingsButton.isSelected = currentSection == Section.SETTINGS
     }
 
     private fun copyDiagnosticLogs() {
@@ -510,20 +684,24 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             minHeight = dp(56)
             isAllCaps = false
             contentDescription = "Sekcja $label"
-            setOnClickListener { action() }
+            setOnClickListener {
+                listSize = PAGE_SIZE
+                action()
+            }
         }
     }
 
     private fun isNotificationAccessEnabled(): Boolean {
-        val enabledListeners = Settings.Secure.getString(
-            contentResolver,
-            "enabled_notification_listeners"
-        ) ?: return false
-
-        return enabledListeners.split(':').any { componentName ->
-            TextUtils.equals(componentName, "$packageName/${ReaderNotificationListenerService::class.java.name}") ||
-                componentName.endsWith("/${ReaderNotificationListenerService::class.java.name}")
+        val service = ComponentName(this, ReaderNotificationListenerService::class.java)
+        if (android.os.Build.VERSION.SDK_INT >= 27) {
+            return getSystemService(NotificationManager::class.java).isNotificationListenerAccessGranted(service)
         }
+        return Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+            .orEmpty().split(':').any { ComponentName.unflattenFromString(it) == service }
+    }
+
+    private companion object {
+        const val PAGE_SIZE = 30
     }
 
     private fun formatTime(timeMillis: Long): String {

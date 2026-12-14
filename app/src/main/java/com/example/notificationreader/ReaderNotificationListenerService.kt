@@ -1,6 +1,8 @@
 package com.example.notificationreader
 
+import android.content.SharedPreferences
 import android.service.notification.NotificationListenerService
+import com.example.notificationreader.message.MessageNotificationDetector
 import android.service.notification.StatusBarNotification
 import android.speech.tts.TextToSpeech
 import com.example.notificationreader.debug.DebugLogStore
@@ -27,17 +29,30 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
     private val decisionCoordinator = NotificationDecisionCoordinator()
     private lateinit var historyRepository: NotificationHistoryRepository
 
+    private lateinit var preferences: NotificationSpeechPrefs
+    private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        // Cancel even text already submitted to the engine when privacy or filters change.
+        pendingMessages.clear()
+        tts?.stop()
+    }
+
     override fun onCreate() {
         super.onCreate()
+        preferences = NotificationSpeechPrefs(this)
+        preferences.register(preferenceListener)
         historyRepository = NotificationHistoryRepository.getInstance(applicationContext)
         tts = TextToSpeech(applicationContext, this)
     }
 
     override fun onInit(status: Int) {
+        android.os.Handler(mainLooper).post { initializeSpeech(status) }
+    }
+
+    private fun initializeSpeech(status: Int) {
+        if (tts == null) return
         if (status == TextToSpeech.SUCCESS) {
             val polishStatus = tts?.setLanguage(Locale("pl", "PL"))
-            ttsReady = polishStatus != TextToSpeech.LANG_MISSING_DATA &&
-                polishStatus != TextToSpeech.LANG_NOT_SUPPORTED
+            ttsReady = polishStatus != null && polishStatus >= TextToSpeech.LANG_AVAILABLE
             flushPendingMessages()
         } else {
             ttsReady = false
@@ -78,7 +93,9 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
             logDecision(sbn.key, rawEvent, decisionCoordinator.decide(rawEvent, interpretation))
             return
         }
-        if (!NotificationSpeechPrefs.isSpeakingEnabled(applicationContext)) {
+        val rules = preferences.rules()
+        val isMessage = MessageNotificationDetector.isMessageCandidate(sbn) || NotificationAnnouncementMapper.isEmail(sbn)
+        if (!rules.allows(rawEvent.packageName, rawEvent.isGroupSummary, isMessage)) {
             logDecision(
                 sbn.key,
                 rawEvent,
@@ -114,15 +131,17 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
             }
         }
 
-        val messageSpeechResult = MessageNotificationSpeechPath.resultFor(sbn)
-        val speechSelection = if (messageSpeechResult != null) {
+        val messageSpeechResult = if (rules.appNameOnly) null else MessageNotificationSpeechPath.resultFor(sbn)
+        val speechSelection = if (rules.appNameOnly) {
+            NotificationSpeechSelection(text = rawEvent.applicationName, templateId = "APP_NAME_ONLY")
+        } else if (messageSpeechResult != null) {
             NotificationSpeechSelection(
                 text = messageSpeechResult.text,
                 templateId = "MESSAGE_" + messageSpeechResult.variant.name
             )
         } else {
             NotificationSpeechSelection(
-                text = NotificationAnnouncementMapper.messageFor(sbn),
+                text = NotificationAnnouncementMapper.messageFor(sbn, rawEvent.applicationName),
                 templateId = "ANNOUNCEMENT_FALLBACK"
             )
         }
@@ -140,6 +159,7 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
     }
 
     override fun onDestroy() {
+        preferences.unregister(preferenceListener)
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -155,7 +175,9 @@ class ReaderNotificationListenerService : NotificationListenerService(), TextToS
             return
         }
 
-        tts?.speak(message, TextToSpeech.QUEUE_ADD, null, "notification-${System.nanoTime()}")
+        message.chunked(TextToSpeech.getMaxSpeechInputLength()).forEach { part ->
+            tts?.speak(part, TextToSpeech.QUEUE_ADD, null, "notification-${System.nanoTime()}")
+        }
     }
 
     private fun flushPendingMessages() {

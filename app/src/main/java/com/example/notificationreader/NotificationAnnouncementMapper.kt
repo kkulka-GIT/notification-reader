@@ -23,15 +23,19 @@ object NotificationAnnouncementMapper {
         "com.yahoo.mobile.client.android.mail"
     )
 
-    fun messageFor(notification: StatusBarNotification): String {
+    fun isEmail(notification: StatusBarNotification): Boolean =
+        notification.packageName.lowercase(Locale.US) in emailPackages ||
+            notification.notification.category == Notification.CATEGORY_EMAIL
+
+    fun messageFor(notification: StatusBarNotification, applicationName: String): String {
         val packageName = notification.packageName.lowercase(Locale.US)
         val category = notification.notification.category
 
         return when {
             packageName in messengerPackages -> "Nowe powiadomienie z Messengera"
             category == Notification.CATEGORY_MESSAGE && packageName in smsPackages -> "Nowy SMS"
-            packageName in emailPackages || category == Notification.CATEGORY_EMAIL -> "Nowa wiadomosc e-mail"
-            else -> "Nowe powiadomienie z aplikacji"
+            isEmail(notification) -> "Nowa wiadomość e-mail"
+            else -> "Nowe powiadomienie z aplikacji $applicationName"
         }
     }
 

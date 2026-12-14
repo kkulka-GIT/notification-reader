@@ -4,8 +4,18 @@ object DebugLogStore {
     private const val MAX_ENTRIES = 100
     private val entries = mutableListOf<DebugLogEntry>()
 
+    var enabled = false
+        @Synchronized set(value) {
+            field = value
+            if (!value) entries.clear()
+        }
+
+    @Synchronized
+    fun clear() = entries.clear()
+
     @Synchronized
     fun add(notificationKey: String?, stage: String, message: String) {
+        if (!enabled) return
         entries.add(
             DebugLogEntry(
                 timestamp = System.currentTimeMillis(),

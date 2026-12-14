@@ -80,12 +80,15 @@ class NotificationHistoryRepository private constructor(context: Context) {
         )
     }
 
-    fun byPackage(packageName: String): List<NotificationHistoryRecord> {
+    fun byId(id: Long): NotificationHistoryRecord? =
+        queryRecords("id = ?", arrayOf(id.toString()), "id", "1").firstOrNull()
+
+    fun byPackage(packageName: String, limit: Int = NotificationHistoryLimitPolicy.MAX_RECORDS): List<NotificationHistoryRecord> {
         return queryRecords(
             selection = "package_name = ?",
             selectionArgs = arrayOf(packageName),
             orderBy = "posted_at DESC, saved_at DESC, id DESC",
-            limit = NotificationHistoryLimitPolicy.MAX_RECORDS.toString()
+            limit = limit.toString()
         )
     }
 

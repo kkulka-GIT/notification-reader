@@ -20,16 +20,23 @@ android {
         buildConfig = true
     }
 
+    buildTypes {
+        create("preview") {
+            applicationIdSuffix = ".preview"
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+        }
+    }
+
     defaultConfig {
         applicationId = "com.example.notificationreader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 }
 
 dependencies {
-    testImplementation(files(rootProject.file(".gradle-dist/gradle-8.10.2/lib/junit-4.13.2.jar")))
-    testImplementation(files(rootProject.file(".gradle-dist/gradle-8.10.2/lib/hamcrest-core-1.3.jar")))
+    testImplementation("junit:junit:4.13.2")
 }
