@@ -7,6 +7,32 @@ class NotificationSpeechPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("notification_speech", Context.MODE_PRIVATE)
 
     val ratePercent get() = prefs.getInt("rate", 100)
+    internal val listening get() = ListeningPolicy(
+        destination = Destination.entries.find { it.name == prefs.getString("destination", null) }
+            ?: Destination.SELECTED,
+        address = prefs.getString("headset_address", null).orEmpty(),
+        outside = OutsideHeadset.entries.find { it.name == prefs.getString("outside", null) }
+            ?: OutsideHeadset.SILENT,
+        pauseOnConversation = prefs.getBoolean(PAUSE_CONVERSATION, true),
+        muted = prefs.getBoolean(QUICK_MUTE, false)
+    )
+    val headsetName get() = prefs.getString("headset_name", null).orEmpty()
+
+    internal fun setDestination(destination: Destination) {
+        prefs.edit().putString("destination", destination.name).apply()
+    }
+
+    fun selectHeadset(address: String, name: String) {
+        require(ListeningPolicy.validAddress(address))
+        prefs.edit().putString("headset_address", address)
+            .putString("headset_name", name)
+            .putString("destination", Destination.SELECTED.name).apply()
+    }
+
+    internal fun setOutside(value: OutsideHeadset) {
+        prefs.edit().putString("outside", value.name).apply()
+    }
+
     val quietHours get() = QuietHours(
         prefs.getInt("quiet_start", 1320),
         prefs.getInt("quiet_end", 420),
@@ -55,6 +81,8 @@ class NotificationSpeechPrefs(context: Context) {
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
 
     companion object {
+        const val QUICK_MUTE = "quick_mute"
+        const val PAUSE_CONVERSATION = "pause_conversation"
         const val ENABLED = "speaking_enabled"
         const val MESSAGES_ONLY = "messages_only"
         const val SKIP_SUMMARIES = "skip_summaries"

@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.example.notificationreader"
-    compileSdk = 34
+    compileSdk = 36
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
@@ -26,14 +26,18 @@ android {
             signingConfig = signingConfigs.getByName("debug")
             isDebuggable = false
         }
+        create("standalone") {
+            initWith(getByName("preview"))
+            applicationIdSuffix = ".v21"
+        }
     }
 
     defaultConfig {
         applicationId = "com.example.notificationreader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "2.0"
+        versionCode = 4
+        versionName = "2.1"
     }
 }
 

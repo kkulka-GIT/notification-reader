@@ -4,7 +4,9 @@ import android.app.*
 import android.content.*
 import android.os.*
 import android.provider.Settings
-import android.speech.tts.TextToSpeech
+import android.graphics.drawable.Icon
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.text.TextUtils
 import android.view.*
 import android.widget.*
@@ -32,15 +34,28 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var body: LinearLayout
     private lateinit var navigation: LinearLayout
-    private var tts: TextToSpeech? = null
-    private var ready = false
+    private lateinit var speech: ReaderSpeech
+    private val audio by lazy { ReaderAudio(applicationContext) }
+    private var resumeDevicePicker = false
     private val handler = Handler(Looper.getMainLooper())
+    private val devices = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refreshAfterSwitch()
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = refreshAfterSwitch()
+    }
+
+    private fun refreshAfterSwitch() {
+        if (tab == Tab.HISTORY && selected == null && pkg == null && !isDestroyed) {
+            handler.removeCallbacks(updateStatus)
+            handler.postDelayed(updateStatus, 350)
+        }
+    }
     private val clock = DateFormat.getTimeInstance(DateFormat.SHORT, Locale("pl", "PL"))
     private val date = DateFormat.getDateInstance(DateFormat.MEDIUM, Locale("pl", "PL"))
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         state?.let {
+            resumeDevicePicker = it.getBoolean("picker")
             tab = Tab.valueOf(it.getString("tab") ?: Tab.HISTORY.name)
             pkg = it.getString("pkg")
             appName = it.getString("name").orEmpty()
@@ -60,20 +75,17 @@ class MainActivity : Activity() {
             root.addView(navigation, full())
             setContentView(root)
         }
-        tts = TextToSpeech(applicationContext) { status ->
-            handler.post {
-                ready = status == TextToSpeech.SUCCESS &&
-                    (tts?.setLanguage(Locale("pl", "PL")) ?: -1) >= TextToSpeech.LANG_AVAILABLE
-            }
-        }
+        speech = ReaderSpeech.acquire(this)
     }
 
     override fun onResume() {
         super.onResume()
         render(if (selected == null) listScroll else 0)
+        audio.manager.registerAudioDeviceCallback(devices, handler)
     }
 
     override fun onPause() {
+        audio.manager.unregisterAudioDeviceCallback(devices)
         if (selected == null) listScroll = scroll.scrollY
         handler.removeCallbacks(updateStatus)
         super.onPause()
@@ -81,6 +93,7 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
+        out.putBoolean("picker", resumeDevicePicker)
         out.putString("tab", tab.name)
         out.putString("pkg", pkg)
         out.putString("name", appName)
@@ -94,9 +107,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         generation++
         handler.removeCallbacksAndMessages(null)
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
+        if (!isChangingConfigurations) speech.stopManual()
+        speech.release()
         super.onDestroy()
     }
 
@@ -203,12 +215,27 @@ class MainActivity : Activity() {
         val paused = rules.pausedUntilMillis > now
         val quiet = rules.quietHours.active()
         val access = hasAccess()
-        val active = access && rules.enabled && !paused && !quiet
+        val policy = prefs.listening
+        val setup = policy.destination != Destination.SYSTEM && (!audio.permissionGranted() ||
+            (policy.destination == Destination.SELECTED && policy.address.isBlank()))
+        val conversation = policy.pauseOnConversation && audio.conversation(speech.playing)
+        val predicted = if (policy.destination == Destination.SYSTEM) null else audio.predicted().singleOrNull()
+        val waiting = policy.destination != Destination.SYSTEM && predicted?.let(policy::accepts) != true
+        val cue = waiting && predicted?.phoneSpeaker == true && policy.outside != OutsideHeadset.SILENT
+        val headset = waiting && !cue
+        val active = access && rules.enabled && !paused && !quiet && !policy.muted && !conversation && !headset
         val message = when {
             !access -> "Brak dostępu"
+            policy.muted -> "Wyciszony"
             !rules.enabled -> "Wyłączony"
             paused -> "Pauza do " + clock.format(Date(rules.pausedUntilMillis))
             quiet -> "Cisza do " + QuietHours.clock(rules.quietHours.end)
+            conversation -> "Pauza podczas rozmowy lub nagrywania"
+            cue && policy.outside == OutsideHeadset.APP_NAME -> "Głośnik · tylko nazwa aplikacji"
+            cue -> "Głośnik · tylko „Nowa wiadomość”"
+            setup -> "Skonfiguruj słuchawkę"
+            headset -> "Czekam na słuchawkę"
+            policy.destination == Destination.SELECTED -> "Słuchawka · " + prefs.headsetName
             rules.appNameOnly -> "Tylko nazwy aplikacji"
             rules.messagesOnly -> "Tylko wiadomości"
             else -> "Włączony"
@@ -220,27 +247,34 @@ class MainActivity : Activity() {
         }
         val title = when {
             !access -> "Nadaj dostęp"
+            policy.muted -> "Cofnij wyciszenie"
             !rules.enabled -> "Włącz odczyt"
             paused -> "Zakończ pauzę"
             quiet -> "Godziny ciszy"
+            setup || headset -> "Ustawienia słuchawki"
             else -> "Wstrzymaj odczyt"
         }
         statusAction.text = title
         statusAction.contentDescription = title
         val symbol = when {
-            active -> R.drawable.pause
-            !access || (quiet && !paused && rules.enabled) -> R.drawable.settings
-            else -> R.drawable.play
+            !access -> R.drawable.settings
+            policy.muted || !rules.enabled || paused -> R.drawable.play
+            quiet || setup || headset -> R.drawable.settings
+            else -> R.drawable.pause
         }
         statusAction.setCompoundDrawablesRelative(icon(symbol, navy), null, null, null)
         statusAction.setOnClickListener {
             when {
                 !access -> explainAccess()
+                policy.muted -> {
+                    prefs.set(NotificationSpeechPrefs.QUICK_MUTE, false)
+                    refreshStatus()
+                }
                 !rules.enabled || paused -> {
                     prefs.set(NotificationSpeechPrefs.ENABLED, true)
                     refreshStatus()
                 }
-                quiet -> open(Tab.SETTINGS)
+                quiet || setup || headset -> open(Tab.SETTINGS)
                 else -> choosePause()
             }
         }
@@ -394,7 +428,7 @@ class MainActivity : Activity() {
     }
 
     private fun closeDetails() {
-        tts?.stop()
+        speech.stopManual()
         selected = null
         render(listScroll)
     }
@@ -413,7 +447,7 @@ class MainActivity : Activity() {
             read(listOf(record.applicationName, record.title, record.body())
                 .distinct().filter { it.isNotBlank() }.joinToString(". "))
         }, if (isLarge) full() else share())
-        controls.addView(button("Zatrzymaj") { tts?.stop() }, if (isLarge) full(8) else share(8))
+        controls.addView(button("Zatrzymaj") { speech.stopManual() }, if (isLarge) full(8) else share(8))
         add(controls)
         add(toggle("Ważne", record.starred) { repository.setStarred(record.id, it) })
         appSwitch(record.packageName, record.applicationName)
@@ -462,6 +496,7 @@ class MainActivity : Activity() {
         add(heading("Opcje", 28), 0)
         val rules = prefs.rules()
         val quiet = rules.quietHours
+        listeningSettings()
         add(heading("Głos"), 18)
         add(toggle("Automatyczny odczyt", rules.enabled) { prefs.set(NotificationSpeechPrefs.ENABLED, it) })
         add(button("Tempo mowy  ·  ${prefs.ratePercent}%", R.drawable.voice) { chooseRate() })
@@ -477,7 +512,7 @@ class MainActivity : Activity() {
         add(toggle("Tylko wiadomości i e-maile", rules.messagesOnly) { prefs.set(NotificationSpeechPrefs.MESSAGES_ONLY, it) })
         add(toggle("Pomijaj podsumowania grup", rules.skipSummaries) { prefs.set(NotificationSpeechPrefs.SKIP_SUMMARIES, it) })
         add(heading("Prywatność"), 20)
-        add(label("Filtry dotyczą automatycznej mowy. Historia zawiera treść do tysiąca ostatnich powiadomień, również ważnych. Ręczny odczyt odtwarza pełną treść.", 16, muted))
+        add(label("Filtry dotyczą automatycznej mowy. Historia zawiera treść do tysiąca ostatnich powiadomień, również ważnych. Przycisk „Odczytaj” pomija filtry treści, ale respektuje wybór słuchawki, wyciszenie i pauzę na rozmowę.", 16, muted))
         add(button(if (hasAccess()) "Zarządzaj dostępem" else "Nadaj dostęp") { explainAccess() })
         add(button("Usuń całą historię", tint = danger) {
             confirm("Usunąć całą historię, również ważne powiadomienia?") {
@@ -485,6 +520,142 @@ class MainActivity : Activity() {
                 toast("Historia usunięta")
             }
         })
+    }
+
+    private val destinations = arrayOf("Wybrana słuchawka", "Dowolne słuchawki Bluetooth", "Zawsze, także przez głośnik")
+    private val outsideOptions = arrayOf("Cisza", "„Nowa wiadomość”", "Tylko nazwa aplikacji")
+
+    private fun listeningSettings() = with(ui) {
+        val policy = prefs.listening
+        add(heading("Gdzie czytać"), 16)
+        add(button(destinations[policy.destination.ordinal], R.drawable.voice, soft,
+            description = "Gdzie czytać. " + destinations[policy.destination.ordinal] + ". Zmień") {
+            AlertDialog.Builder(this@MainActivity).setTitle("Gdzie czytać")
+                .setSingleChoiceItems(destinations, policy.destination.ordinal) { dialog, index ->
+                    dialog.dismiss()
+                    val chosen = Destination.entries[index]
+                    if (chosen == Destination.SYSTEM) {
+                        AlertDialog.Builder(this@MainActivity).setTitle("Zezwolić na głośnik?")
+                            .setMessage("Po rozłączeniu słuchawki telefon może przeczytać prywatne wiadomości na głos.")
+                            .setPositiveButton("Zezwól") { _, _ ->
+                                prefs.setDestination(chosen)
+                                render(scroll.scrollY)
+                            }.setNegativeButton("Anuluj", null).show()
+                    } else {
+                        prefs.setDestination(chosen)
+                        render(scroll.scrollY)
+                        if (chosen == Destination.SELECTED || !audio.permissionGranted()) {
+                            requestBluetooth(chosen == Destination.SELECTED)
+                        }
+                    }
+                }.setNegativeButton("Anuluj", null).show()
+        })
+        if (policy.destination != Destination.SYSTEM) {
+            if (policy.destination == Destination.SELECTED) {
+                val name = prefs.headsetName
+                add(button(if (name.isBlank()) "Wybierz słuchawkę" else "Słuchawka · $name") {
+                    requestBluetooth(true)
+                })
+            } else if (!audio.permissionGranted()) {
+                add(button("Zezwól na rozpoznawanie słuchawek") { requestBluetooth(false) })
+            }
+            val description = when {
+                Build.VERSION.SDK_INT < 28 -> "Rozpoznanie urządzenia wymaga Androida 9 lub nowszego."
+                !audio.permissionGranted() -> "Do rozpoznania słuchawek potrzebna jest zgoda na dostęp do urządzeń w pobliżu."
+                policy.destination == Destination.SELECTED && policy.address.isBlank() ->
+                    "Wybierz swoją słuchawkę z listy sparowanych urządzeń. Do tego czasu Czytnik milczy."
+                policy.destination == Destination.HEADSETS ->
+                    "Odczyt działa na rozpoznanych słuchawkach. Jeśli telefon nie rozpoznaje typu, wybierz konkretną słuchawkę."
+                else -> "Pełny odczyt tylko w wybranej słuchawce. Po rozłączeniu odczyt się zatrzyma. Zaległe wiadomości zostaną w historii."
+            }
+            add(label(description, 16, muted))
+            add(button("Bez słuchawki · " + outsideOptions[policy.outside.ordinal]) {
+                AlertDialog.Builder(this@MainActivity).setTitle("Na głośniku telefonu")
+                    .setSingleChoiceItems(outsideOptions, policy.outside.ordinal) { dialog, index ->
+                        prefs.setOutside(OutsideHeadset.entries[index])
+                        dialog.dismiss()
+                        render(scroll.scrollY)
+                    }.setNegativeButton("Anuluj", null).show()
+            })
+            if (policy.outside != OutsideHeadset.SILENT) {
+                add(label("Przez głośnik usłyszysz tylko wybrany komunikat. Nadawca i treść pozostaną w historii.", 16, muted))
+            }
+        }
+        add(heading("Wyciszenie"), 20)
+        add(toggle("Wycisz czytnik", policy.muted) { prefs.set(NotificationSpeechPrefs.QUICK_MUTE, it) })
+        add(toggle("Wstrzymaj na czas rozmowy", policy.pauseOnConversation) {
+            prefs.set(NotificationSpeechPrefs.PAUSE_CONVERSATION, it)
+        })
+        add(label("Czytnik poczeka, gdy Android zgłosi rozmowę, użycie mikrofonu lub odtwarzanie mowy. Nie nagrywa dźwięku.", 16, muted))
+        if (Build.VERSION.SDK_INT >= 33) {
+            add(button("Dodaj kafelek „Wycisz czytnik”", R.drawable.pause) { addTile() })
+        } else {
+            add(label("W edycji szybkich ustawień Androida dodaj kafelek „Wycisz czytnik”.", 16, muted))
+        }
+    }
+
+    private fun requestBluetooth(picker: Boolean) {
+        if (Build.VERSION.SDK_INT >= 31 && !audio.permissionGranted()) {
+            resumeDevicePicker = picker
+            requestPermissions(arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT), CONNECT_REQUEST)
+        } else if (picker) chooseHeadset()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        if (code != CONNECT_REQUEST) return
+        val picker = resumeDevicePicker
+        resumeDevicePicker = false
+        render(scroll.scrollY)
+        if (!audio.permissionGranted()) {
+            AlertDialog.Builder(this).setTitle("Brak dostępu do Bluetooth")
+                .setMessage("Odczyt treści przez Bluetooth pozostanie wyłączony. W ustawieniach aplikacji zezwól na dostęp do urządzeń w pobliżu.")
+                .setPositiveButton("Ustawienia") { _, _ ->
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName")))
+                }.setNegativeButton("Zamknij", null).show()
+        } else if (picker) chooseHeadset()
+    }
+
+    private fun chooseHeadset() {
+        val paired = audio.paired()
+        if (paired.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("Brak sparowanych urządzeń")
+                .setMessage("Włącz Bluetooth i sparuj słuchawkę z telefonem. Następnie wróć do wyboru słuchawki.")
+                .setPositiveButton("Bluetooth") { _, _ ->
+                    try { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                    catch (_: ActivityNotFoundException) { toast("Otwórz ustawienia Bluetooth telefonu.") }
+                }.setNegativeButton("Anuluj", null).show()
+            return
+        }
+        val labels = paired.map { entry ->
+            if (paired.count { it.name == entry.name } > 1) entry.name + " · " + entry.address.takeLast(5)
+            else entry.name
+        }
+        AlertDialog.Builder(this).setTitle("Wybierz swoją słuchawkę")
+            .setSingleChoiceItems(labels.toTypedArray(), paired.indexOfFirst { it.address == prefs.listening.address }) { dialog, index ->
+                val choice = paired[index]
+                prefs.selectHeadset(choice.address, labels[index])
+                dialog.dismiss()
+                render(scroll.scrollY)
+            }.setNegativeButton("Anuluj", null).show()
+    }
+
+    private fun addTile() {
+        if (Build.VERSION.SDK_INT < 33) return
+        try {
+            getSystemService(StatusBarManager::class.java).requestAddTileService(
+                ComponentName(this, ReaderMuteTile::class.java), "Wycisz czytnik",
+                Icon.createWithResource(this, R.drawable.voice), mainExecutor
+            ) { result ->
+                when (result) {
+                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> toast("Dodano kafelek")
+                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> toast("Kafelek jest już dodany")
+                    else -> toast("Kafelek można dodać w edycji szybkich ustawień.")
+                }
+            }
+        } catch (_: RuntimeException) {
+            toast("Dodaj kafelek w edycji szybkich ustawień Androida.")
+        }
     }
 
     private fun chooseRate() {
@@ -514,20 +685,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun read(message: String) {
-        if (!ready) {
-            toast("Głos nie jest gotowy. Sprawdź polską syntezę mowy w ustawieniach telefonu.")
-            return
-        }
-        tts?.setSpeechRate(SpeechRates.multiplier(prefs.ratePercent))
-        message.chunked(TextToSpeech.getMaxSpeechInputLength()).forEachIndexed { index, part ->
-            val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            if (tts?.speak(part, mode, null, "manual-$index") != TextToSpeech.SUCCESS) {
-                toast("Nie udało się odczytać tekstu")
-                return
-            }
-        }
-    }
+    private fun read(message: String) = speech.read(message)
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
@@ -542,7 +700,7 @@ class MainActivity : Activity() {
             return
         }
         AlertDialog.Builder(this).setTitle("Dostęp do powiadomień")
-            .setMessage("Czytnik będzie zapisywać lokalnie do tysiąca powiadomień. Może wypowiedzieć prywatną treść również przy zablokowanym ekranie. W Opcjach możesz ograniczyć odczyt do nazwy aplikacji.")
+            .setMessage("Czytnik będzie zapisywać lokalnie do tysiąca powiadomień. W Opcjach wybierz słuchawkę. Przy dozwolonym wyjściu głos działa także przy zablokowanym ekranie. Wyłącz automatyczny odczyt w poprzedniej wersji Czytnika.")
             .setPositiveButton("Ustawienia Androida") { _, _ -> accessSettings() }
             .setNegativeButton("Anuluj", null).show()
     }
@@ -564,5 +722,8 @@ class MainActivity : Activity() {
             .orEmpty().split(':').any { ComponentName.unflattenFromString(it) == service }
     }
 
-    private companion object { const val PAGE = 30 }
+    private companion object {
+        const val PAGE = 30
+        const val CONNECT_REQUEST = 24
+    }
 }
